@@ -123,7 +123,16 @@ python -m scripts.tok_train --max-chars=50000000
 python -m scripts.base_train --depth=4 --max-seq-len=512 --device-batch-size=1 --total-batch-size=512 --num-iterations=20 --eval-every=-1 --eval-tokens=512 --core-metric-every=-1 --sample-every=-1
 ```
 
-The `neuron` device is detected automatically. To use several NeuronCores, launch with `torchrun --standalone --nproc_per_node=4 -m scripts.base_train -- ...` and multiply `--total-batch-size` by the process count. The first step compiles, which takes 20 to 50 seconds. Keep `--sample-every=-1 --core-metric-every=-1` during training on Neuron (in-training sampling took about 15 minutes at d6) and evaluate afterwards with `scripts.base_eval`. Tested through d12 on one NeuronCore; d24 needs more than one NeuronCore's memory.
+The `neuron` device is detected automatically. To use several NeuronCores, launch with `torchrun --standalone --nproc_per_node=<N> -m scripts.base_train -- ...`; a trn2.48xlarge runs 64 ranks (one per logical NeuronCore with LNC=2). The first step compiles: about 100 seconds for d20 with an empty compile cache, a few seconds once the cache is warm. Keep `--sample-every=-1 --core-metric-every=-1` during training on Neuron (in-training sampling took about 15 minutes at d6) and evaluate afterwards with `scripts.base_eval`. Tested through d20 on 64 NeuronCores.
+
+### Results: d20 on one trn2.48xlarge
+
+| Model | Train time | CORE |
+|---|---|---|
+| OpenAI GPT-2 (1.6B), 2019 checkpoint | 168 hours | 0.2565 |
+| nanochat d20 (897M), one trn2.48xlarge | 2.42 hours | 0.2319 |
+
+d20 trained with `NANOCHAT_DTYPE=bfloat16 torchrun --standalone --nproc_per_node=64 -m scripts.base_train -- --depth=20 --target-param-data-ratio=8 --device-batch-size=1 --eval-every=-1 --core-metric-every=-1 --sample-every=-1` (3,320 steps, 3.48B tokens), then `chat_sft` for 456 steps. d20 is smaller than the depth where nanochat reaches GPT-2 capability (about d24 to d26).
 
 ## Precision / dtype
 
