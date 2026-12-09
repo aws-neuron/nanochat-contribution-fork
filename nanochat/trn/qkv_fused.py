@@ -16,7 +16,7 @@ import torch
 from torch_neuronx.nki_hop import wrap_nki
 from torch_neuronx.utils import get_logical_neuron_cores
 
-from nanochat.trn.kernels.qkv_prologue import qkv_fwd, qkv_bwd
+from nanochat.trn.kernels.qkv_prologue import qkv_bwd, qkv_fwd
 
 QK_SCALE = 1.2
 _kf, _kb = wrap_nki(qkv_fwd), wrap_nki(qkv_bwd)
@@ -42,7 +42,7 @@ class FusedQKV(torch.autograd.Function):
     @staticmethod
     def backward(ctx, gq, gk, gv):
         xf, W, q, k, rinv, cn, sn, vef, sg, wg = ctx.saved_tensors
-        B, T, C, H, D, lnc, gated = ctx.meta
+        B, T, C, _, _, lnc, gated = ctx.meta
         N = B * T
         f = lambda t: t.reshape(N, C).contiguous()
         dx, dp, xn, dve, dpre = _kb[(lnc,)](xf, W, q, k, f(gq), f(gk), f(gv), rinv, cn, sn, vef, sg, wg, gated=gated)

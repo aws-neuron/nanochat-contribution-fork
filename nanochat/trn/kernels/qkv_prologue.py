@@ -13,13 +13,14 @@ Layouts (all row-major, contiguous):
       out1 = y1*c + y2*s,  out2 = y2*c - y1*s.
   rinv (N, 2H+1) fp32: per-head 1/rms of q (cols 0..H-1) and k (H..2H-1), and of x (col 2H).
 """
+import os
+
 import nki
 import nki.isa as nisa
 import nki.language as nl
 
 P = 128
 BANK = 512          # fp32 columns per PSUM bank
-import os
 DMA_T = os.environ.get('QKV_DMA_T', '1') == '1'
 ROPE_BF16 = os.environ.get('QKV_ROPE_BF16', '0') == '1'
 EPS = 0.0078125     # torch.finfo(bfloat16).eps, = F.rms_norm(eps=None) on bf16
@@ -182,7 +183,6 @@ def qkv_bwd(x, w, q, k, gq, gk, gv, rinv, cos, sin, ve, sg, wg, gated: bool = Fa
     ncores = nl.num_programs(0)
     core = nl.program_id(0)
     per = NT // ncores
-    S2 = 1.0 / (1.44 * 1.44 * D)
 
     dx = nl.ndarray((N, C), dtype=x.dtype, buffer=nl.shared_hbm)
     dp = nl.ndarray((N, O), dtype=x.dtype, buffer=nl.shared_hbm)
