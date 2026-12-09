@@ -85,10 +85,7 @@ user_config = vars(args).copy()  # for logging
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
-synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
-if device_type == "neuron":
-    import torch_neuronx # the Neuron dispatch is async; without a sync, dt would measure launch time
-    synchronize = torch_neuronx.synchronize
+synchronize = {"cuda": torch.cuda.synchronize, "neuron": torch.accelerator.synchronize}.get(device_type, lambda: None)
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
 if device_type == "cuda":
     gpu_device_name = torch.cuda.get_device_name(0)
@@ -246,11 +243,8 @@ def disable_fp8(model):
 # Compile the model
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
-if device_type == "neuron":
-    # A whole-model graph is too big for the Neuron compiler, but the Blocks are shape-identical, so one
-    # Block graph is compiled once and reused by every layer.
-    for i, block in enumerate(model.transformer.h):
-        model.transformer.h[i] = torch.compile(block, backend="neuron", dynamic=False)
+if device_type == "neuron":  # neuronx-cc fails on a whole-model graph past ~4 layers; compile each Block in place
+    for block in model.transformer.h: block.compile(dynamic=False)
 else:
     model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
 

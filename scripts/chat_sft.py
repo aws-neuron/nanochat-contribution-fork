@@ -115,7 +115,10 @@ for name, fallback, source in [
         print0(f"Using {name}={arg_val}")
 
 orig_model = model
-model = torch.compile(model, dynamic=False)
+if device_type == "neuron":  # neuronx-cc fails on a whole-model graph past ~4 layers; compile each Block in place
+    for block in model.transformer.h: block.compile(dynamic=False)
+else:
+    model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops()
 tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per iteration for a single rank
@@ -202,11 +205,14 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
     it = 0  # iteration counter
 
     def refill_buffer():
-        nonlocal cursor, epoch
+        nonlocal cursor, epoch, consumed
         while len(conv_buffer) < buffer_size:
             conversation = dataset[cursor]
             ids, mask = tokenizer.render_conversation(conversation)
-            conv_buffer.append((ids, mask))
+            if any(mask):
+                conv_buffer.append((ids, mask))
+            else:  # truncation at 2048 tokens cut off every assistant token: 0 targets would make the loss 0/0 = NaN
+                consumed += ddp_world_size
             cursor += ddp_world_size
             if cursor >= dataset_size:
                 cursor = cursor % dataset_size

@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from collections import deque
 from nanochat.common import compute_init, autodetect_device_type, COMPUTE_DTYPE
 from nanochat.checkpoint_manager import load_model
+from nanochat.gpt import norm
 
 # -----------------------------------------------------------------------------
 # Calculator tool helpers
@@ -179,7 +180,7 @@ class Engine:
         device = self.model.get_device()
         # Allocate the KV cache in the compute dtype so it matches what the forward pass emits
         dtype = COMPUTE_DTYPE
-        rng = torch.Generator(device=device)
+        rng = torch.Generator(device="cpu" if device.type == "neuron" else device)  # multinomial runs on CPU on Neuron
         rng.manual_seed(seed)
 
         # Get the special tokens we need to coordinate the tool use state machine
@@ -194,19 +195,22 @@ class Engine:
         # 1) Run a batch 1 prefill of the prompt tokens
         m = self.model.config
         kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
+        n = len(tokens)
+        prompt = tokens + [bos] * (min(-(-n // 256) * 256, m.sequence_len) - n) if device.type == "neuron" else tokens  # Neuron compiles one graph per shape: pad to a 256-token bucket
         kv_cache_prefill = KVCache(
             batch_size=1,
-            seq_len=len(tokens),
+            seq_len=len(prompt),
             device=device,
             dtype=dtype,
             **kv_model_kwargs,
         )
-        ids = torch.tensor([tokens], dtype=torch.long, device=device)
+        ids = torch.tensor([prompt], dtype=torch.long, device=device)
         logits = self.model.forward(ids, kv_cache=kv_cache_prefill)
-        logits = logits[:, -1, :].expand(num_samples, -1)  # (num_samples, vocab_size)
+        logits = logits.index_select(1, torch.tensor([n - 1], device=device))[:, 0, :].expand(num_samples, -1)  # last real token: (num_samples, vocab_size)
 
         # 2) Replicate the KV cache for each sample/row
         kv_length_hint = (len(tokens) + max_tokens) if max_tokens is not None else self.model.config.sequence_len
+        if device.type == "neuron": kv_length_hint = m.sequence_len  # same cache shape for every prompt
         kv_cache_decode = KVCache(
             batch_size=num_samples,
             seq_len=kv_length_hint,
@@ -216,6 +220,9 @@ class Engine:
         )
         kv_cache_decode.prefill(kv_cache_prefill)
         del kv_cache_prefill # no need to keep this memory around
+        if len(prompt) > n:  # drop the padding: decode masks the positions past n and overwrites them
+            kv_cache_decode.cache_seqlens.fill_(n)
+            kv_cache_decode.prev_embedding = norm(self.model.transformer.wte(torch.tensor([[tokens[-1]]] * num_samples, device=device)).to(dtype))
 
         # 3) Initialize states for each sample
         row_states = [RowState(tokens.copy()) for _ in range(num_samples)]

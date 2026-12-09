@@ -22,6 +22,10 @@ def neuron_available():
         return False
     return True
 
+if neuron_available():
+    torch.compiler.set_default_backend("neuron")  # every torch.compile below targets Neuron
+    torch._dynamo.config.enable_dynamo_decompositions = False  # Dynamo otherwise emits an Inductor-only fma op (add_ with tensor alpha)
+
 def _detect_compute_dtype():
     env = os.environ.get("NANOCHAT_DTYPE")
     if env is not None:
