@@ -195,6 +195,12 @@ _last = None
 def embedding(idx: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """F.embedding(idx, weight) on Neuron: int32 indices, NKI backward when training (see module docstring)."""
     training = weight.requires_grad and torch.is_grad_enabled()
+    if (training and idx.device.type == "neuron" and os.environ.get("NANOCHAT_EMB_SORT", "1") == "1"
+            and not supported(idx, weight.shape[0], weight.shape[1])):
+        # NKI kernel needs D % 512 == 0 (d20: D = 1280 is not): use the sort-based compiled backward instead of
+        # the eager scatter (~2 ms vs ~20 ms per lookup at 16384 tokens with --optlevel 1)
+        from nanochat.trn.embedding_sort import embedding as _sorted_embedding
+        return _sorted_embedding(idx, weight)
     idx32, plan = _prepared(idx, weight.shape[0], weight.shape[1], training)
     if plan is None:
         return F.embedding(idx32, weight)

@@ -17,6 +17,8 @@ Two choices, both measured at d24 / MBS 8 / T 2048 and fixed here:
     pointwise ops in the backward instead of saving their fp32 outputs): saved bytes 4240 -> 2192 MiB. Scoped to this
     compile; the Block compiles keep torch_neuronx's default partitioner.
 """
+import os
+
 import torch
 
 
@@ -38,7 +40,7 @@ def neuron_mincut_backend(gm, example_inputs, **kwargs):
         nb.aot_autograd = orig
 
 
-def head_ce_loss_math(x, W, targets, vocab_size, softcap, ignore_index=-1, chunk_size=512):
+def head_ce_loss_math(x, W, targets, vocab_size, softcap, ignore_index=-1, chunk_size=int(os.environ.get("NANOCHAT_CE_CHUNK", "512"))):
     """The loss as plain PyTorch (what the compiled `head_ce_loss` implements; usable eagerly on any device).
 
     x:       (B, T, D) activation dtype (bf16 on Neuron)

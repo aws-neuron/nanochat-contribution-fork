@@ -12,6 +12,7 @@ Notable features:
 - Flash Attention 3 integration
 """
 
+import os
 from functools import partial
 from dataclasses import dataclass
 
@@ -54,6 +55,8 @@ class GPTConfig:
 def norm(x):
     return F.rms_norm(x, (x.size(-1),)) # note that this will run in bf16, seems ok
 
+FUSED_QKV = os.environ.get('NANOCHAT_FUSED_QKV', '0') == '1'
+
 class Linear(nn.Linear):
     """nn.Linear that casts weights to match input dtype in forward.
     Replaces autocast: master weights stay fp32 for optimizer precision,
@@ -93,29 +96,33 @@ class CausalSelfAttention(nn.Module):
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache):
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, raw=False):
         B, T, C = x.size()
 
-        # Project the input to get queries, keys, and values
-        # Shape: (B, T, H, D) - FA3's native layout, no transpose needed!
-        q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
-        k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
-        v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
+        if raw:  # x is the un-normalized residual stream: fused norm + QKV + QK-norm + RoPE kernel
+            from nanochat.trn.qkv_fused import fused_qkv
+            q, k, v = fused_qkv(self, x, cos_sin, ve)  # ve gate applied inside the kernel
+        else:
+            # Project the input to get queries, keys, and values
+            # Shape: (B, T, H, D) - FA3's native layout, no transpose needed!
+            q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
+            k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
+            v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
 
-        # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
-        if ve is not None:
-            ve = ve.view(B, T, self.n_kv_head, self.head_dim)
-            gate = 3 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))  # (B, T, n_kv_head), range (0, 3)
-            v = v + gate.unsqueeze(-1) * ve
+            # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
+            if ve is not None:
+                ve = ve.view(B, T, self.n_kv_head, self.head_dim)
+                gate = 3 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))  # (B, T, n_kv_head), range (0, 3)
+                v = v + gate.unsqueeze(-1) * ve
 
-        # Apply Rotary Embeddings to queries and keys to get relative positional encoding
-        cos, sin = cos_sin
-        # QK norm before rotary: rotary rotates pairs of dims, so it keeps the per-head L2 norm and
-        # norm(rotary(x)) == rotary(norm(x)) up to rounding. Trainium compiles this order to faster code.
-        q, k = norm(q), norm(k) # QK norm
-        q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
-        q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
-        k = k * 1.2
+            # Apply Rotary Embeddings to queries and keys to get relative positional encoding
+            cos, sin = cos_sin
+            # QK norm before rotary: rotary rotates pairs of dims, so it keeps the per-head L2 norm and
+            # norm(rotary(x)) == rotary(norm(x)) up to rounding. Trainium compiles this order to faster code.
+            q, k = norm(q), norm(k) # QK norm
+            q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
+            q = q * 1.2  # sharper attention (split scale between Q and K), TODO think through better
+            k = k * 1.2
 
         # Flash Attention (FA3 or SDPA fallback)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
@@ -163,6 +170,11 @@ class Block(nn.Module):
         self.activation_checkpoint = config.activation_checkpoint
 
     def _fwd_attn(self, x, ve, cos_sin, window_size, kv_cache):
+        return self._attn_in(x, ve, cos_sin, window_size, kv_cache)
+
+    def _attn_in(self, x, ve, cos_sin, window_size, kv_cache):
+        if FUSED_QKV and kv_cache is None and x.device.type == 'neuron':
+            return self.attn(x, ve, cos_sin, window_size, kv_cache, raw=True)
         return self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
 
     def _fwd_mlp(self, x):
@@ -171,14 +183,23 @@ class Block(nn.Module):
     def _checkpoint(self, function, *args):
         return torch.utils.checkpoint.checkpoint(function, *args, use_reentrant=False, preserve_rng_state=False)
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache):
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, x0=None, rl=None, xl=None):
+        if x0 is not None:  # per-layer residual mix, inside the compiled graph (was eager in the GPT loop)
+            x = rl * x + xl * x0
         # Two checkpoint regions (attn, then mlp): measurably faster than one region over the whole Block on
         # Trainium (2164.9 vs 2184.4 ms/step at d24). Training-only: under no_grad there is nothing to recompute.
         if self.activation_checkpoint and torch.is_grad_enabled():
-            x = x + self._checkpoint(self._fwd_attn, x, ve, cos_sin, window_size, kv_cache)
-            x = x + self._checkpoint(self._fwd_mlp, x)
+            mode = os.environ.get("NANOCHAT_CKPT", "both")  # both | attn | mlp: which region is recomputed
+            if mode in ("both", "attn"):
+                x = x + self._checkpoint(self._fwd_attn, x, ve, cos_sin, window_size, kv_cache)
+            else:
+                x = x + self._fwd_attn(x, ve, cos_sin, window_size, kv_cache)
+            if mode in ("both", "mlp"):
+                x = x + self._checkpoint(self._fwd_mlp, x)
+            else:
+                x = x + self._fwd_mlp(x)
         else:
-            x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
+            x = x + self._attn_in(x, ve, cos_sin, window_size, kv_cache)
             x = x + self.mlp(norm(x))
         return x
 
@@ -541,10 +562,15 @@ class GPT(nn.Module):
         n_layer = self.config.n_layer
         backout_layer = n_layer // 2  # cache at halfway point
         x_backout = None
+        mix_in_block = kv_cache is None and os.environ.get("NANOCHAT_MIX_IN_BLOCK", "1") == "1" and x.device.type == "neuron"
+        rls, xls = self.resid_lambdas.unbind(0), self.x0_lambdas.unbind(0)  # views: no device op per layer
         for i, block in enumerate(self.transformer.h):
-            x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = backend.embedding(idx, self.value_embeds[str(i)].weight).to(x.dtype) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
+            if mix_in_block:
+                x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, x0, rls[i], xls[i])
+            else:
+                x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+                x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
             if i == backout_layer:
                 x_backout = x
         # Subtract mid-layer residual to remove low-level features before logit projection
