@@ -174,7 +174,9 @@ class Block(nn.Module):
 
     def _attn_in(self, x, ve, cos_sin, window_size, kv_cache):
         if FUSED_QKV and kv_cache is None and x.device.type == 'neuron':
-            return self.attn(x, ve, cos_sin, window_size, kv_cache, raw=True)
+            from nanochat.trn.qkv_fused import supported
+            if supported(self.attn):
+                return self.attn(x, ve, cos_sin, window_size, kv_cache, raw=True)
         return self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
 
     def _fwd_mlp(self, x):

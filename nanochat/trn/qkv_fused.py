@@ -54,6 +54,18 @@ class FusedQKV(torch.autograd.Function):
         return dx.view(B, T, C), dwq, dwk, dwv, None, None, None, None, None, None
 
 
+WEIGHT_SBUF_LIMIT = 160 * 1024   # bytes per partition for the resident [Wq|Wk|Wv]; d28 (C=1792) uses 150 KB
+
+
+def supported(attn):
+    """Shapes the kernels handle: no GQA, even head_dim <= 512 (one PSUM bank holds whole heads), and the bf16 weights
+    resident in SBUF (above the limit, d32 at C=2048, the forward spills and is ~10x slower than the torch path)."""
+    C, D = attn.n_embd, attn.head_dim
+    gate_ok = attn.ve_gate is None or attn.ve_gate_channels <= min(C, 512)
+    weight_bytes = -(-C // 128) * 3 * C * 2
+    return attn.n_kv_head == attn.n_head and D % 2 == 0 and D <= 512 and gate_ok and weight_bytes <= WEIGHT_SBUF_LIMIT
+
+
 def fused_qkv(attn, x, cos_sin, ve=None):
     """attn: CausalSelfAttention; x: (B, T, C) un-normalized block input. Returns q, k, v (B, T, H, D)."""
     B, T, _ = x.shape
